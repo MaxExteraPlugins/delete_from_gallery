@@ -6,7 +6,7 @@ __description__ = (
     "Добавляет кнопки «Удалить с устройства» и «Отправить и удалить» в меню выбора медиа."
 )
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.2.5"
+__version__ = "1.2.6"
 __icon__ = "MaxExteraPluginsStickers/23"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.10.6"
@@ -247,12 +247,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -277,19 +292,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -312,30 +336,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -391,7 +419,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -454,25 +482,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -553,26 +563,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -586,7 +578,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -601,7 +594,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -616,11 +609,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -628,7 +622,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -640,7 +633,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -681,7 +677,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -1009,6 +1005,46 @@ class DeleteFromGalleryPlugin(BasePlugin):
         except BaseException:
             pass
 
+    def _safe_notify(self, msg, is_error=False):
+        def _show():
+            try:
+                if is_error:
+                    BulletinHelper.show_error(str(msg))
+                else:
+                    BulletinHelper.show_info(str(msg))
+            except Exception:
+                pass
+        run_on_ui_thread(_show)
+
+    def _ensure_activity_result_hook(self):
+        if getattr(self, "_ar_hook_installed", False):
+            return
+        try:
+            from hook_utils import find_class
+            la_cls = find_class("org.telegram.ui.LaunchActivity")
+            if la_cls is None:
+                return
+            me = self
+            class _DeleteResultHook(MethodHook):
+                def after_hooked_method(self_h, param):
+                    try:
+                        if not param.args or len(param.args) < 2:
+                            return
+                        req_code = int(param.args[0])
+                        res_code = int(param.args[1])
+                        if req_code == 9310:
+                            pending = getattr(me, "_pending_delete_valid", None)
+                            me._pending_delete_valid = None
+                            if res_code == -1 and pending:
+                                me._clean_media_controller_albums(pending)
+                                me._safe_notify(L.g("deleted_count", len(pending)), is_error=False)
+                    except Exception:
+                        pass
+            self.hook_all_methods(la_cls, "onActivityResult", _DeleteResultHook())
+            self._ar_hook_installed = True
+        except Exception:
+            pass
+
     def _execute_media_deletion(self, activity, resolver, uris, valid, sdk):
         try:
             if activity is None:
@@ -1016,43 +1052,47 @@ class DeleteFromGalleryPlugin(BasePlugin):
             if sdk >= 30:
                 try:
                     from android.provider import MediaStore
+                    self._ensure_activity_result_hook()
                     pi = MediaStore.createDeleteRequest(resolver, uris)
                     if activity is not None:
-                        activity.startIntentSenderForResult(pi.getIntentSender(), 110, None, 0, 0, 0)
+                        self._pending_delete_valid = list(valid)
+                        activity.startIntentSenderForResult(pi.getIntentSender(), 9310, None, 0, 0, 0)
                         self._safe_notify(L.g("confirm_delete"), is_error=False)
                     else:
                         self._safe_notify(L.g("cannot_get_activity"), is_error=True)
                 except BaseException as e:
+                    self._pending_delete_valid = None
                     self.log(f"[DeleteFromGallery] createDeleteRequest error: {e}")
                     self._safe_notify(L.g("failed_request_delete"), is_error=True)
             else:
-                deleted = 0
-                for i in range(uris.size()):
-                    try:
-                        if resolver.delete(uris.get(i), None, None) > 0:
-                            deleted += 1
-                    except BaseException as e:
-                        self.log(f"[DeleteFromGallery] ContentResolver.delete error: {e}")
-
-                if deleted < len(valid):
-                    for entry in valid:
+                def _bg_del():
+                    deleted = 0
+                    for i in range(uris.size()):
                         try:
-                            path = str(entry.path) if entry.path is not None else None
-                            if path is None:
-                                continue
-                            from java.io import File as JFile
-                            f = JFile(path)
-                            if f.exists() and f.delete():
+                            if resolver.delete(uris.get(i), None, None) > 0:
                                 deleted += 1
-                        except BaseException:
-                            pass
+                        except BaseException as e:
+                            self.log(f"[DeleteFromGallery] ContentResolver.delete error: {e}")
 
-                if deleted > 0:
-                    self._safe_notify(L.g("deleted_count", deleted), is_error=False)
-                else:
-                    self._safe_notify(L.g("cannot_delete_files"), is_error=True)
+                    if deleted < len(valid):
+                        for entry in valid:
+                            try:
+                                path = str(entry.path) if entry.path is not None else None
+                                if path is None:
+                                    continue
+                                from java.io import File as JFile
+                                f = JFile(path)
+                                if f.exists() and f.delete():
+                                    deleted += 1
+                            except BaseException:
+                                pass
 
-            self._clean_media_controller_albums(valid)
+                    if deleted > 0:
+                        run_on_ui_thread(lambda: self._clean_media_controller_albums(valid))
+                        self._safe_notify(L.g("deleted_count", deleted), is_error=False)
+                    else:
+                        self._safe_notify(L.g("cannot_delete_files"), is_error=True)
+                threading.Thread(target=_bg_del, daemon=True).start()
         except BaseException as e:
             self.log(f"[DeleteFromGallery] Media deletion error: {e}")
 
@@ -1121,11 +1161,13 @@ class DeleteFromGalleryPlugin(BasePlugin):
                 except BaseException as e:
                     self.log(f"[DeleteFromGallery] Delayed delete error: {e}")
 
+            has_video = any(bool(getattr(e, "isVideo", False)) for e in valid)
+            delay_ms = 4500 if has_video else 2500
             try:
-                run_on_ui_thread(do_delayed_delete, 600)
+                run_on_ui_thread(do_delayed_delete, delay_ms)
             except BaseException:
                 import threading
-                threading.Timer(0.6, lambda: run_on_ui_thread(do_delayed_delete)).start()
+                threading.Timer(delay_ms / 1000.0, lambda: run_on_ui_thread(do_delayed_delete)).start()
         else:
             self._clear_selection(layout, parent_alert)
             self._execute_media_deletion(activity, resolver, uris, valid, sdk)
